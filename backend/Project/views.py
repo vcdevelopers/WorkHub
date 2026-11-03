@@ -1380,6 +1380,8 @@ class TaskViewSet(TenantModelViewSet):
             'Task Topic',
             'Description',
             'Priority',
+            'Status',
+            'Created Date',
             'Due Date',
             'Due Time',
             'Project',
@@ -1408,6 +1410,8 @@ class TaskViewSet(TenantModelViewSet):
             'Implement User Authentication API',
             'Setup JWT login endpoints, refresh tokens and RBAC middleware',
             'P1',
+            'In Progress',
+            today_str,
             today_str,
             '17:00',
             proj_1,
@@ -1423,6 +1427,8 @@ class TaskViewSet(TenantModelViewSet):
             'Design Dashboard UI Layout',
             'Create responsive statistics widgets, navigation drawer and activity charts',
             'P2',
+            'Yet to Start',
+            today_str,
             future_date_1,
             '18:30',
             proj_2,
@@ -1438,6 +1444,8 @@ class TaskViewSet(TenantModelViewSet):
             'Database Query Optimization',
             'Analyze slow queries and create database indices on tasks and projects',
             'P3',
+            'Done',
+            today_str,
             future_date_2,
             '14:00',
             proj_3,
@@ -1457,6 +1465,7 @@ class TaskViewSet(TenantModelViewSet):
         import json
         from django.utils import timezone
         from django.contrib.auth.models import User
+        from django.db.models import Q
         from .models import Task, Project
         from .serializers import parse_flexible_time
 
@@ -1467,6 +1476,7 @@ class TaskViewSet(TenantModelViewSet):
         default_project_id = request.data.get('default_project_id') if is_dict_data else None
         default_assigned_to_id = request.data.get('default_assigned_to_id') if is_dict_data else None
         default_priority = (request.data.get('default_priority') if is_dict_data else None) or 'P3'
+        default_status = (request.data.get('default_status') if is_dict_data else None) or 'pending'
 
         rows_to_process = []
         uploaded_file = request.FILES.get('file')
@@ -1506,21 +1516,43 @@ class TaskViewSet(TenantModelViewSet):
         users_by_username = {}
         users_by_email = {}
         users_by_id = {}
-        for u in User.objects.all():
-            users_by_username[u.username.lower().strip()] = u
-            if u.email:
-                users_by_email[u.email.lower().strip()] = u
+        users_by_fullname = {}
+        all_users = list(User.objects.all())
+        for u in all_users:
             users_by_id[str(u.id)] = u
+            u_name = (u.username or '').strip().lower()
+            if u_name:
+                users_by_username[u_name] = u
+            u_mail = (u.email or '').strip().lower()
+            if u_mail:
+                users_by_email[u_mail] = u
+            
+            full_n = (u.get_full_name() or '').strip().lower()
+            if full_n:
+                users_by_fullname[full_n] = u
+            fn = (u.first_name or '').strip().lower()
+            ln = (u.last_name or '').strip().lower()
+            if fn and ln:
+                users_by_fullname[f"{fn} {ln}"] = u
+                users_by_fullname[f"{ln} {fn}"] = u
+            elif fn:
+                users_by_fullname[fn] = u
 
         fallback_project = None
         if default_project_id and str(default_project_id) in projects_by_id:
             fallback_project = projects_by_id[str(default_project_id)]
         if not fallback_project:
-            fallback_project, _ = Project.objects.get_or_create(
-                name="General Workspace",
-                organization=org,
-                defaults={'created_by': user, 'department': 'General'}
-            )
+            fallback_project = Project.objects.filter(
+                name__iexact="General Workspace",
+                organization=org
+            ).first()
+            if not fallback_project:
+                fallback_project = Project.objects.create(
+                    name="General Workspace",
+                    organization=org,
+                    created_by=user,
+                    department='General'
+                )
             projects_by_name[fallback_project.name.lower().strip()] = fallback_project
             projects_by_id[str(fallback_project.id)] = fallback_project
 
@@ -1577,6 +1609,94 @@ class TaskViewSet(TenantModelViewSet):
             else:
                 priority = 'P3'
 
+            # Status extraction & normalization: Yet to Start, In Progress, Done, Blocked
+            raw_status = (
+                norm.get('status') or
+                norm.get('task_status') or
+                norm.get('state') or
+                default_status or
+                'pending'
+            )
+            raw_status_str = str(raw_status).strip().lower()
+            if any(k in raw_status_str for k in ['done', 'complet', 'finish', 'close']):
+                task_status = 'completed'
+            elif any(k in raw_status_str for k in ['in_progress', 'in progress', 'inprogress', 'working', 'active']):
+                task_status = 'in_progress'
+            elif any(k in raw_status_str for k in ['blocked', 'delayed', 'delay', 'hold', 'on_hold', 'on hold', 'waiting']):
+                task_status = 'delayed'
+            elif any(k in raw_status_str for k in ['yet to start', 'yet_to_start', 'todo', 'to do', 'to_do', 'pending', 'open', 'planning', 'not started']):
+                task_status = 'pending'
+            else:
+                task_status = 'pending'
+
+            # Created Date & Time extraction
+            raw_created_date = (
+                norm.get('created_date') or
+                norm.get('created_at') or
+                norm.get('createddate') or
+                norm.get('createdat') or
+                norm.get('creation_date') or
+                norm.get('creationdate') or
+                norm.get('date_created') or
+                norm.get('created')
+            )
+            raw_created_time = (
+                norm.get('created_time') or
+                norm.get('createdtime') or
+                norm.get('creation_time')
+            )
+            custom_created_dt = None
+            if raw_created_date:
+                raw_c_str = str(raw_created_date).strip()
+                parsed_c_date = None
+                parsed_c_time = None
+
+                # Extract time part if embedded in date string (ISO or space separated)
+                if 'T' in raw_c_str:
+                    c_parts = raw_c_str.split('T')
+                    date_part = c_parts[0].strip()
+                    time_part = c_parts[1].split('Z')[0].split('+')[0].strip()
+                    raw_c_str = date_part
+                    if not raw_created_time and time_part:
+                        raw_created_time = time_part
+                elif ' ' in raw_c_str and ':' in raw_c_str:
+                    c_parts = raw_c_str.split(' ', 1)
+                    date_part = c_parts[0].strip()
+                    time_part = c_parts[1].strip()
+                    raw_c_str = date_part
+                    if not raw_created_time and time_part:
+                        raw_created_time = time_part
+
+                if raw_c_str.isdigit() and len(raw_c_str) in (4, 5):
+                    try:
+                        from datetime import date as py_date, timedelta as py_timedelta
+                        parsed_c_date = py_date(1899, 12, 30) + py_timedelta(days=int(raw_c_str))
+                    except Exception:
+                        pass
+                if not parsed_c_date:
+                    date_formats = (
+                        '%Y-%m-%d', '%d-%m-%Y', '%m/%d/%Y', '%d/%m/%Y', '%Y/%m/%d',
+                        '%d.%m.%Y', '%m-%d-%Y', '%d-%b-%Y', '%d-%B-%Y', '%b-%d-%Y',
+                        '%d/%m/%y', '%d-%m-%y', '%m/%d/%y', '%y-%m-%d', '%d %b %Y',
+                        '%d %B %Y', '%b %d, %Y', '%B %d, %Y'
+                    )
+                    for fmt in date_formats:
+                        try:
+                            parsed_c_date = timezone.datetime.strptime(raw_c_str, fmt).date()
+                            break
+                        except ValueError:
+                            pass
+
+                if parsed_c_date:
+                    if raw_created_time:
+                        parsed_c_time = parse_flexible_time(raw_created_time)
+                    if not parsed_c_time:
+                        parsed_c_time = now.time()
+
+                    custom_created_dt = timezone.datetime.combine(parsed_c_date, parsed_c_time)
+                    if timezone.is_naive(custom_created_dt):
+                        custom_created_dt = timezone.make_aware(custom_created_dt, timezone.get_current_timezone())
+
             # Robust due date extraction across variations
             raw_due_date = norm.get('due_date') or norm.get('duedate') or norm.get('due') or norm.get('date') or norm.get('deadline') or norm.get('task_due_date') or norm.get('target_date')
             if not raw_due_date:
@@ -1588,7 +1708,6 @@ class TaskViewSet(TenantModelViewSet):
             due_date = None
             if raw_due_date:
                 raw_due_date_str = str(raw_due_date).strip().split('T')[0].split(' ')[0]
-                # Excel serial date support (e.g. 45582)
                 if raw_due_date_str.isdigit() and len(raw_due_date_str) in (4, 5):
                     try:
                         from datetime import date as py_date, timedelta as py_timedelta
@@ -1628,7 +1747,6 @@ class TaskViewSet(TenantModelViewSet):
                         assigned_project = found_proj
                         projects_by_name[proj_str.lower()] = found_proj
                     else:
-                        # User specified a project that does not exist yet; auto-create so task attaches to this exact project
                         new_proj = Project.objects.create(
                             name=proj_str,
                             organization=org,
@@ -1641,20 +1759,58 @@ class TaskViewSet(TenantModelViewSet):
             if not assigned_project:
                 assigned_project = fallback_project
 
-            raw_assignee = norm.get('assigned_to') or norm.get('assignee') or norm.get('assigned')
+            # Assignee resolution: support username, email, full name, matching username
+            raw_assignee = (
+                norm.get('assigned_to') or
+                norm.get('assignee') or
+                norm.get('assigned') or
+                norm.get('assignedto') or
+                norm.get('assigned_user')
+            )
             assigned_user = None
             if raw_assignee:
                 assignee_str = str(raw_assignee).strip()
+                assignee_lower = assignee_str.lower()
                 if assignee_str in users_by_id:
                     assigned_user = users_by_id[assignee_str]
-                elif assignee_str.lower() in users_by_username:
-                    assigned_user = users_by_username[assignee_str.lower()]
-                elif assignee_str.lower() in users_by_email:
-                    assigned_user = users_by_email[assignee_str.lower()]
+                elif assignee_lower in users_by_username:
+                    assigned_user = users_by_username[assignee_lower]
+                elif assignee_lower in users_by_email:
+                    assigned_user = users_by_email[assignee_lower]
+                elif assignee_lower in users_by_fullname:
+                    assigned_user = users_by_fullname[assignee_lower]
                 else:
-                    found_user = User.objects.filter(username__iexact=assignee_str).first() or User.objects.filter(email__iexact=assignee_str).first()
-                    if found_user:
-                        assigned_user = found_user
+                    # Look at matching username or name of the user
+                    for u in all_users:
+                        u_uname = (u.username or '').lower()
+                        u_fname = (u.first_name or '').lower()
+                        u_lname = (u.last_name or '').lower()
+                        u_full = (u.get_full_name() or '').lower()
+                        u_email = (u.email or '').lower()
+
+                        if (
+                            assignee_lower == u_fname or
+                            assignee_lower == u_lname or
+                            assignee_lower == u_full or
+                            assignee_lower in u_uname or
+                            u_uname in assignee_lower or
+                            assignee_lower in u_full or
+                            (u_email and assignee_lower in u_email)
+                        ):
+                            assigned_user = u
+                            break
+
+                    if not assigned_user:
+                        found_user = User.objects.filter(
+                            Q(username__iexact=assignee_str) |
+                            Q(email__iexact=assignee_str) |
+                            Q(first_name__iexact=assignee_str) |
+                            Q(last_name__iexact=assignee_str) |
+                            Q(username__icontains=assignee_str)
+                        ).first()
+                        if found_user:
+                            assigned_user = found_user
+
             if not assigned_user:
                 assigned_user = fallback_assignee or user
 
@@ -1685,18 +1841,28 @@ class TaskViewSet(TenantModelViewSet):
                     estimated_effort=estimated_effort,
                     effort_unit=effort_unit,
                     is_urgent=is_urgent,
-                    status='pending',
+                    status=task_status,
+                    started_at=now if task_status == 'in_progress' else None,
+                    completion_date=now if task_status == 'completed' else None,
                     created_by=user,
                     organization=org
                 )
                 if assigned_user:
                     task.assignees.add(assigned_user)
 
-                created_tasks.append(self.get_serializer(task).data)
+                # If created date was added, set task created_at to that exact date and time
+                if custom_created_dt:
+                    Task.objects.filter(id=task.id).update(created_at=custom_created_dt)
+                    task.created_at = custom_created_dt
+
+                serialized_task = self.get_serializer(task).data
+                created_tasks.append(serialized_task)
 
                 assignee_label = assigned_user.get_full_name() or assigned_user.username if assigned_user else 'Unassigned'
                 proj_label = assigned_project.name if assigned_project else 'General Workspace'
+                created_dt_str = custom_created_dt.strftime('%Y-%m-%d %I:%M %p') if custom_created_dt else time_display
 
+                task_title_escaped = str(task.title).replace('"', "'")
                 logs.append({
                     'timestamp': timestamp_now,
                     'time_display': time_display,
@@ -1705,14 +1871,16 @@ class TaskViewSet(TenantModelViewSet):
                     'task_id': task.id,
                     'title': task.title,
                     'priority': task.priority,
+                    'task_status': task_status,
                     'project': proj_label,
                     'assigned_to': assignee_label,
                     'due_date': str(task.due_date),
-                    'message': f"[{time_display}] Created task #{task.id}: \"{task.title}\" | {task.priority} | Project: {proj_label} | Assigned: {assignee_label}"
+                    'created_at': task.created_at.isoformat() if hasattr(task.created_at, 'isoformat') else str(task.created_at),
+                    'message': f"[{time_display}] Created task #{task.id}: '{task_title_escaped}' | Status: {task_status} | {task.priority} | Created: {created_dt_str} | Project: {proj_label} | Assigned: {assignee_label}"
                 })
 
             except Exception as e:
-                err_text = f"Row #{idx} (\"{title}\"): Error creating task - {str(e)}"
+                err_text = f"Row #{idx} ('{title}'): Error creating task - {str(e)}"
                 errors.append(err_text)
                 logs.append({
                     'timestamp': timestamp_now,

@@ -383,6 +383,10 @@ def event_update(request, pk):
             meeting.attendees.set(request.data['internal_attendee_ids'])
         if 'external_emails' in request.data:
             meeting.external_attendees = request.data['external_emails']
+        if 'platform' in request.data:
+            meeting.platform = request.data['platform']
+        if 'meeting_link' in request.data:
+            meeting.meeting_link = request.data['meeting_link']
                 
         meeting.save()
         return Response({"message": "Meeting updated successfully"})
