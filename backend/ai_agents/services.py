@@ -70,126 +70,303 @@ class AIGatewayService:
         return prompt, live_data
 
     def handle_database_first(self, message, live_data):
-        """Database-first heuristic processing to skip LLM for basic queries."""
-        lower_msg = message.lower()
+        """Database-first heuristic processing to dynamically answer queries directly from live DB records."""
+        lower_msg = message.lower().strip()
         
         # Error check
         if "error" in live_data or "detail" in live_data:
             return f"Debug Error fetching context: {str(live_data)}"
 
-        # 1. Tasks
-        if any(w in lower_msg for w in ["my tasks", "due tasks", "pending tasks", "what are my tasks", "show tasks", "todo", "assigned to me", "assigned"]):
-            raw_tasks = live_data.get('tasks', [])
-            
-            # Filter tasks based on the specific request
-            tasks = []
-            for t in raw_tasks:
-                status = str(t.get('status', '')).lower()
-                is_completed = status in ['completed', 'done']
-                
-                # Never show completed tasks for these queries
-                if is_completed:
-                    continue
-                    
-                # If they specifically asked for "due" tasks, only show tasks with a due date
-                if "due" in lower_msg:
-                    if str(t.get('due', 'None')) == 'None':
-                        continue
-                        
-                # If they specifically asked for "pending", only show pending/not-started tasks
-                if "pending" in lower_msg:
-                    if status not in ['pending', 'yet_to_start', 'yet to start']:
-                        continue
-                        
-                tasks.append(t)
-                
-            if not tasks: 
-                msg = "You currently have no tasks assigned."
-                if "due" in lower_msg: msg = "You have no due tasks right now."
-                elif "pending" in lower_msg: msg = "You have no pending tasks right now."
-                return f"<div class='text-slate-500 italic'>{msg}</div>"
-            
-            html = "<div class='mb-3 font-semibold text-slate-800 text-sm'>Here are your tasks:</div><div class='flex flex-col gap-2.5'>"
-            for t in tasks:
-                priority = t.get('priority', 'P3')
-                p_color = 'bg-red-100 text-red-700' if priority in ['P1', 'P2'] else 'bg-blue-100 text-blue-700'
-                status = str(t.get('status')).replace('_', ' ').title()
-                due = t.get('due', 'No due date')
-                if due == 'None': due = 'No due date'
-                
+        completed_statuses = {'done', 'completed', 'closed'}
+        raw_tasks = live_data.get('tasks', [])
+        delegated_tasks = live_data.get('delegatedTasks', [])
+        workspace_tasks = live_data.get('workspacePendingTasks', [])
+        task_summary = live_data.get('taskSummary', {})
+        current_user = live_data.get('currentUser', {})
+
+        # ── 1. Tasks Queries ────────────────────────────────────────────────────────
+        task_keywords = [
+            "task", "tasks", "todo", "to-do", "pending", "assigned", "work to do", 
+            "what should i do", "my day", "what are my", "show my", "due"
+        ]
+        if any(w in lower_msg for w in task_keywords):
+            is_completed_query = any(w in lower_msg for w in ["completed", "done", "finished", "closed"]) and not any(w in lower_msg for w in ["pending", "todo", "open", "remaining"])
+            is_due_query = any(w in lower_msg for w in ["due", "deadline", "today"])
+            is_count_query = any(w in lower_msg for w in ["how many", "count", "number of", "total pending", "tasks pending"])
+            is_all_workspace = any(w in lower_msg for w in ["all tasks", "workspace tasks", "all pending", "team tasks", "everyone"])
+
+            # 1.A Completed Tasks
+            if is_completed_query:
+                completed = [t for t in raw_tasks if str(t.get('status', '')).lower().strip() in completed_statuses]
+                if not completed:
+                    return "<div class='text-slate-500 italic'>You haven't completed any tasks yet.</div>"
+                html = f"<div class='mb-2.5 font-semibold text-slate-800 text-sm'>You have <strong>{len(completed)}</strong> completed task{'s' if len(completed) != 1 else ''}:</div><div class='flex flex-col gap-2.5'>"
+                for t in completed:
+                    html += f"""
+                    <div class='p-3 bg-white border border-slate-200 rounded-xl shadow-sm flex flex-col gap-1.5'>
+                      <div class='flex items-start justify-between gap-2'>
+                        <span class='font-medium text-slate-800 leading-tight line-through text-slate-500'>{t.get('title')}</span>
+                        <span class='text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-700 shrink-0'>Done</span>
+                      </div>
+                      <div class='text-[11px] text-slate-400 font-medium'>{t.get('project', 'General')}</div>
+                    </div>
+                    """
+                html += "</div>"
+                return html
+
+            # 1.B Workspace-Wide Tasks (if admin asks or specifically asks for all tasks)
+            if is_all_workspace and workspace_tasks:
+                html = f"<div class='mb-2.5 font-semibold text-slate-800 text-sm'>Workspace Pending Tasks (<strong>{len(workspace_tasks)}</strong> total):</div><div class='flex flex-col gap-2.5'>"
+                for t in workspace_tasks:
+                    priority = t.get('priority', 'P3')
+                    p_color = 'bg-red-100 text-red-700' if priority in ['P1', 'P2'] else 'bg-blue-100 text-blue-700'
+                    status = str(t.get('status', 'Pending')).replace('_', ' ').title()
+                    assigned = t.get('assigned_to', 'Unassigned')
+                    html += f"""
+                    <div class='p-3 bg-white border border-slate-200 rounded-xl shadow-sm flex flex-col gap-1.5 hover:border-indigo-300 transition-colors'>
+                      <div class='flex items-start justify-between gap-2'>
+                        <span class='font-medium text-slate-800 leading-tight'>{t.get('title')}</span>
+                        <span class='text-[10px] font-bold px-2 py-0.5 rounded-full {p_color} shrink-0'>{priority}</span>
+                      </div>
+                      <div class='flex items-center justify-between text-[11px] text-slate-500 mt-1 font-medium'>
+                        <span class='bg-slate-100 px-2 py-0.5 rounded text-slate-600'>{status}</span>
+                        <span class='text-slate-500'>👤 {assigned}</span>
+                      </div>
+                    </div>
+                    """
+                html += "</div>"
+                return html
+
+            # 1.C User Pending Tasks
+            user_pending = [t for t in raw_tasks if str(t.get('status', '')).lower().strip() not in completed_statuses]
+
+            # Filter for due tasks if requested
+            if is_due_query:
+                user_pending = [t for t in user_pending if t.get('due') and str(t.get('due')) not in ('None', 'null', '')]
+
+            # If user has pending tasks assigned directly to them
+            if user_pending:
+                count = len(user_pending)
+                prefix_msg = f"You have <strong>{count} pending task{'s' if count != 1 else ''}</strong> assigned to you:"
+                if is_due_query:
+                    prefix_msg = f"You have <strong>{count} task{'s' if count != 1 else ''} with upcoming due dates:</strong>"
+
+                html = f"<div class='mb-2.5 font-semibold text-slate-800 text-sm'>{prefix_msg}</div><div class='flex flex-col gap-2.5'>"
+                for t in user_pending:
+                    priority = t.get('priority', 'P3')
+                    p_color = 'bg-red-100 text-red-700' if priority in ['P1', 'P2'] else 'bg-blue-100 text-blue-700'
+                    raw_status = str(t.get('status', 'pending'))
+                    status_display = "To Do" if raw_status == 'todo' else raw_status.replace('_', ' ').replace('-', ' ').title()
+                    due = t.get('due', 'No due date')
+                    if due in (None, 'None', 'null', ''): due = 'No due date'
+                    project_name = t.get('project', 'My Tasks')
+
+                    html += f"""
+                    <div class='p-3 bg-white border border-slate-200 rounded-xl shadow-sm flex flex-col gap-1.5 hover:border-indigo-300 transition-colors'>
+                      <div class='flex items-start justify-between gap-2'>
+                        <span class='font-medium text-slate-800 leading-tight'>{t.get('title')}</span>
+                        <span class='text-[10px] font-bold px-2 py-0.5 rounded-full {p_color} shrink-0'>{priority}</span>
+                      </div>
+                      <div class='text-[11px] text-slate-500 font-medium'>📁 {project_name}</div>
+                      <div class='flex items-center justify-between text-[11px] text-slate-500 mt-0.5 font-medium'>
+                        <span class='bg-slate-100 px-2 py-0.5 rounded text-slate-600'>{status_display}</span>
+                        <span class='flex items-center gap-1'><svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z"></path></svg> {due}</span>
+                      </div>
+                    </div>
+                    """
+                html += "</div>"
+                return html
+
+            # If user has 0 assigned pending tasks, check delegated / created tasks
+            delegated_pending = [t for t in delegated_tasks if str(t.get('status', '')).lower().strip() not in completed_statuses]
+            if delegated_pending:
+                count = len(delegated_pending)
+                html = f"<div class='mb-2 text-slate-700 text-sm'>You have <strong>0 pending tasks</strong> directly assigned to you.</div>"
+                html += f"<div class='mb-2.5 font-semibold text-slate-800 text-sm'>However, you have <strong>{count} delegated task{'s' if count != 1 else ''}</strong> created for your team:</div><div class='flex flex-col gap-2.5'>"
+                for t in delegated_pending:
+                    priority = t.get('priority', 'P3')
+                    p_color = 'bg-red-100 text-red-700' if priority in ['P1', 'P2'] else 'bg-blue-100 text-blue-700'
+                    status = str(t.get('status', 'pending')).replace('_', ' ').title()
+                    assigned = t.get('assigned_to', 'Unassigned')
+                    html += f"""
+                    <div class='p-3 bg-white border border-slate-200 rounded-xl shadow-sm flex flex-col gap-1.5 hover:border-indigo-300 transition-colors'>
+                      <div class='flex items-start justify-between gap-2'>
+                        <span class='font-medium text-slate-800 leading-tight'>{t.get('title')}</span>
+                        <span class='text-[10px] font-bold px-2 py-0.5 rounded-full {p_color} shrink-0'>{priority}</span>
+                      </div>
+                      <div class='flex items-center justify-between text-[11px] text-slate-500 mt-1 font-medium'>
+                        <span class='bg-slate-100 px-2 py-0.5 rounded text-slate-600'>{status}</span>
+                        <span class='text-slate-500 font-medium'>👤 Assigned to: {assigned}</span>
+                      </div>
+                    </div>
+                    """
+                html += "</div>"
+                return html
+
+            # If workspace has pending tasks and user is admin
+            if workspace_tasks:
+                count = len(workspace_tasks)
+                html = f"<div class='mb-2 text-slate-700 text-sm'>You have <strong>0 pending tasks</strong> directly assigned to you.</div>"
+                html += f"<div class='mb-2.5 font-semibold text-slate-800 text-sm'>Across your workspace, there are <strong>{count} pending task{'s' if count != 1 else ''}</strong>:</div><div class='flex flex-col gap-2.5'>"
+                for t in workspace_tasks[:10]:
+                    priority = t.get('priority', 'P3')
+                    p_color = 'bg-red-100 text-red-700' if priority in ['P1', 'P2'] else 'bg-blue-100 text-blue-700'
+                    status = str(t.get('status', 'Pending')).replace('_', ' ').title()
+                    assigned = t.get('assigned_to', 'Unassigned')
+                    html += f"""
+                    <div class='p-3 bg-white border border-slate-200 rounded-xl shadow-sm flex flex-col gap-1.5 hover:border-indigo-300 transition-colors'>
+                      <div class='flex items-start justify-between gap-2'>
+                        <span class='font-medium text-slate-800 leading-tight'>{t.get('title')}</span>
+                        <span class='text-[10px] font-bold px-2 py-0.5 rounded-full {p_color} shrink-0'>{priority}</span>
+                      </div>
+                      <div class='flex items-center justify-between text-[11px] text-slate-500 mt-1 font-medium'>
+                        <span class='bg-slate-100 px-2 py-0.5 rounded text-slate-600'>{status}</span>
+                        <span class='text-slate-500'>👤 {assigned}</span>
+                      </div>
+                    </div>
+                    """
+                html += "</div>"
+                return html
+
+            # Check if all assigned tasks are done
+            completed_count = len([t for t in raw_tasks if str(t.get('status', '')).lower().strip() in completed_statuses])
+            if completed_count > 0:
+                return f"<div class='text-slate-600'>You have <strong>0 pending tasks</strong> right now! All <strong>{completed_count}</strong> of your assigned tasks are completed. 🎉</div>"
+
+            return "<div class='text-slate-500 italic'>You currently have no tasks assigned.</div>"
+
+        # ── 2. Projects ────────────────────────────────────────────────────────────
+        if any(w in lower_msg for w in ["project", "projects"]):
+            projects = live_data.get('projects', [])
+            if not projects:
+                return "<div class='text-slate-500 italic'>No projects found in the workspace.</div>"
+            html = f"<div class='mb-2.5 font-semibold text-slate-800 text-sm'>Workspace Projects (<strong>{len(projects)}</strong> total):</div><div class='flex flex-col gap-2.5'>"
+            for p in projects:
+                status = str(p.get('status', 'Active')).title()
+                p_tasks = p.get('tasks_count', 0)
+                p_pending = p.get('pending_tasks_count', 0)
                 html += f"""
                 <div class='p-3 bg-white border border-slate-200 rounded-xl shadow-sm flex flex-col gap-1.5 hover:border-indigo-300 transition-colors'>
                   <div class='flex items-start justify-between gap-2'>
-                    <span class='font-medium text-slate-800 leading-tight'>{t.get('title')}</span>
-                    <span class='text-[10px] font-bold px-2 py-0.5 rounded-full {p_color} shrink-0'>{priority}</span>
+                    <span class='font-medium text-slate-800 leading-tight'>{p.get('name')}</span>
+                    <span class='text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 shrink-0'>{status}</span>
                   </div>
-                  <div class='flex items-center justify-between text-[11px] text-slate-500 mt-1 font-medium'>
-                    <span class='bg-slate-100 px-2 py-0.5 rounded text-slate-600'>{status}</span>
-                    <span class='flex items-center gap-1'><svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z"></path></svg> {due}</span>
+                  <div class='flex items-center justify-between text-[11px] text-slate-500 mt-0.5 font-medium'>
+                    <span>Total Tasks: {p_tasks}</span>
+                    <span class='text-amber-600 font-semibold'>Pending: {p_pending}</span>
                   </div>
                 </div>
                 """
             html += "</div>"
             return html
-            
-        # 2. Meetings / Calendar
-        if any(w in lower_msg for w in ["meeting", "schedule", "calendar"]):
+
+        # ── 3. Meetings / Calendar ──────────────────────────────────────────────────
+        if any(w in lower_msg for w in ["meeting", "meetings", "schedule", "calendar", "call"]):
             meetings = live_data.get('meetings', [])
-            if not meetings: return "<div class='text-slate-500 italic'>You have no upcoming meetings scheduled.</div>"
+            if not meetings: 
+                return "<div class='text-slate-500 italic'>You have no upcoming meetings scheduled.</div>"
             
-            html = "<div class='mb-3 font-semibold text-slate-800 text-sm'>Here are your upcoming meetings:</div><div class='flex flex-col gap-2.5'>"
+            html = f"<div class='mb-2.5 font-semibold text-slate-800 text-sm'>Here are your upcoming meetings (<strong>{len(meetings)}</strong>):</div><div class='flex flex-col gap-2.5'>"
             for m in meetings:
+                time_str = str(m.get('time', ''))[:16].replace('T', ' ')
+                duration = m.get('duration', 30)
                 html += f"""
                 <div class='p-3 bg-white border border-slate-200 rounded-xl shadow-sm flex flex-col gap-1.5 hover:border-purple-300 transition-colors border-l-4 border-l-purple-500'>
                   <span class='font-medium text-slate-800 leading-tight'>{m.get('title')}</span>
-                  <div class='flex items-center text-[11px] text-slate-500 mt-0.5 font-medium'>
-                    <span class='flex items-center gap-1'><svg class="w-3 h-3 text-purple-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z"></path></svg> {str(m.get('time'))[:16]}</span>
+                  <div class='flex items-center justify-between text-[11px] text-slate-500 mt-0.5 font-medium'>
+                    <span class='flex items-center gap-1'><svg class="w-3 h-3 text-purple-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z"></path></svg> {time_str}</span>
+                    <span>{duration} mins</span>
                   </div>
                 </div>
                 """
             html += "</div>"
             return html
             
-        # 3. HR & Leave
-        if any(w in lower_msg for w in ["leave balance", "my leave", "vacation days"]):
+        # ── 4. HR & Leave ──────────────────────────────────────────────────────────
+        if any(w in lower_msg for w in ["leave", "leaves", "vacation", "holiday", "time off"]):
             balance = live_data.get('hr', {}).get('leaveBalance', 0)
-            return f"Your current leave balance is {balance} days."
+            return f"<div class='p-3 bg-white border border-slate-200 rounded-xl shadow-sm text-slate-800 text-sm'>Your current leave balance is <strong>{balance} days</strong>.</div>"
             
-        # 4. Pending Approvals
-        if any(w in lower_msg for w in ["approvals", "pending approvals", "requests"]):
+        # ── 5. Pending Approvals ───────────────────────────────────────────────────
+        if any(w in lower_msg for w in ["approval", "approvals", "requests", "pending request"]):
             approvals = live_data.get('hr', {}).get('pendingApprovals', [])
-            if not approvals: return "You have no pending approvals."
-            return "Here are your pending requests:\n" + "\n".join([f"- {a.get('title')} ({a.get('status')})" for a in approvals])
+            if not approvals: 
+                return "<div class='text-slate-500 italic'>You have no pending approvals.</div>"
+            html = f"<div class='mb-2.5 font-semibold text-slate-800 text-sm'>You have <strong>{len(approvals)}</strong> pending approval{'s' if len(approvals) != 1 else ''}:</div><div class='flex flex-col gap-2.5'>"
+            for a in approvals:
+                html += f"""
+                <div class='p-3 bg-white border border-slate-200 rounded-xl shadow-sm flex flex-col gap-1'>
+                  <div class='font-medium text-slate-800 text-sm'>{a.get('title') or a.get('type', 'Request')}</div>
+                  <div class='text-[11px] text-slate-500'>{a.get('detail', '')}</div>
+                  <div class='text-[10px] font-bold text-amber-600 uppercase mt-1'>Status: {a.get('status', 'Pending')}</div>
+                </div>
+                """
+            html += "</div>"
+            return html
             
-        # 5. Directory / Employees
-        if any(w in lower_msg for w in ["colleagues", "employees", "who works here", "team members", "who is"]):
+        # ── 6. Directory / Employees ───────────────────────────────────────────────
+        if any(w in lower_msg for w in ["colleague", "colleagues", "employee", "employees", "who works here", "team member", "team members", "who is", "directory", "staff"]):
             employees = live_data.get('hr', {}).get('employees', [])
-            if not employees: return "No employee data found."
+            if not employees: 
+                return "<div class='text-slate-500 italic'>No employee records found in directory.</div>"
             
             # Simple keyword search for a specific name
-            search_query = lower_msg.replace("who is ", "").replace("find ", "").strip()
-            if search_query and search_query not in ["colleagues", "employees", "who works here", "team members"]:
+            search_query = lower_msg.replace("who is ", "").replace("find ", "").replace("employee ", "").strip()
+            if search_query and search_query not in ["colleagues", "employees", "who works here", "team members", "directory", "team", "staff"]:
                 matches = [e for e in employees if search_query in e.get('name', '').lower()]
                 if matches:
-                    return f"Found matching employees:\n" + "\n".join([f"- {e.get('name')} ({e.get('role')})" for e in matches])
+                    html = f"<div class='mb-2 font-semibold text-slate-800 text-sm'>Found {len(matches)} matching employee{'s' if len(matches) != 1 else ''}:</div><div class='flex flex-col gap-2'>"
+                    for e in matches:
+                        html += f"<div class='p-2.5 bg-white border border-slate-200 rounded-lg text-xs font-medium text-slate-700 flex justify-between'><span>👤 {e.get('name')}</span><span class='text-slate-500'>{e.get('role')}</span></div>"
+                    html += "</div>"
+                    return html
             
-            # Default to list all
-            return "Here is the team directory:\n" + "\n".join([f"- {e.get('name')} ({e.get('role')})" for e in employees[:10]])
+            html = f"<div class='mb-2 font-semibold text-slate-800 text-sm'>Team Directory ({len(employees)} members):</div><div class='flex flex-col gap-2'>"
+            for e in employees[:10]:
+                html += f"<div class='p-2.5 bg-white border border-slate-200 rounded-lg text-xs font-medium text-slate-700 flex justify-between'><span>👤 {e.get('name')}</span><span class='text-slate-500'>{e.get('role')}</span></div>"
+            html += "</div>"
+            return html
             
-        # 6. Leads / Boards
-        if any(w in lower_msg for w in ["my leads", "sales", "pipeline"]):
+        # ── 7. Leads / Boards ──────────────────────────────────────────────────────
+        if any(w in lower_msg for w in ["lead", "leads", "pipeline", "board card", "sales"]):
             leads = live_data.get('leads', [])
-            if not leads: return "You have no active leads in your pipeline."
-            return "Here is your active pipeline:\n" + "\n".join([f"- {l.get('title')} (Stage: {l.get('column')})" for l in leads])
+            if not leads: 
+                return "<div class='text-slate-500 italic'>You have no active leads in your pipeline.</div>"
+            html = f"<div class='mb-2 font-semibold text-slate-800 text-sm'>Active Pipeline ({len(leads)} leads):</div><div class='flex flex-col gap-2'>"
+            for l in leads:
+                html += f"<div class='p-2.5 bg-white border border-slate-200 rounded-lg text-xs text-slate-700 flex justify-between font-medium'><span>📌 {l.get('title')}</span><span class='text-indigo-600'>{l.get('column')}</span></div>"
+            html += "</div>"
+            return html
             
-        # 7. Knowledge Base
-        if any(w in lower_msg for w in ["articles", "knowledge base", "documents", "docs"]):
-            articles = live_data.get('knowledge', [])
-            if not articles: return "No knowledge base articles found."
-            return "Here are some top articles from the Knowledge Base:\n" + "\n".join([f"- **{a.get('title')}**: {a.get('excerpt')}" for a in articles])
-            
-        # Fallback to Gemini if no local matching logic handles this
-        return None # Proceed to Gemini
+        # ── 8. User Profile ────────────────────────────────────────────────────────
+        if any(w in lower_msg for w in ["who am i", "my profile", "my role", "logged in as"]):
+            user_name = current_user.get('name', 'User')
+            user_role = current_user.get('role', 'Member')
+            return f"<div class='p-3 bg-white border border-slate-200 rounded-xl shadow-sm text-slate-800 text-sm'>You are currently logged in as <strong>{user_name}</strong> (Role: <span class='font-semibold text-indigo-600'>{user_role}</span>).</div>"
+
+        # ── 9. Greetings & Help ────────────────────────────────────────────────────
+        greetings = ["hi", "hello", "hey", "help", "what can you do", "who are you", "start"]
+        words = set(lower_msg.replace("?", "").replace("!", "").split())
+        if any(g in words for g in greetings) or lower_msg in greetings:
+            user_name = current_user.get('name', 'there')
+            return f"""
+            <div class='p-3.5 bg-white border border-slate-200 rounded-xl shadow-sm text-slate-800 text-sm'>
+              <div class='font-semibold mb-1.5 text-indigo-600'>Hello, {user_name}! 👋</div>
+              <p class='text-xs text-slate-600 mb-2.5'>I am your WorkHub AI Assistant with direct access to your workspace database. Ask me anything like:</p>
+              <ul class='text-xs text-slate-600 list-disc list-inside space-y-1 font-medium'>
+                <li><strong>'Show pending tasks'</strong> or <strong>'What are my tasks?'</strong></li>
+                <li><strong>'How many tasks are pending?'</strong></li>
+                <li><strong>'Show upcoming meetings'</strong></li>
+                <li><strong>'What is my leave balance?'</strong></li>
+                <li><strong>'Show active projects'</strong></li>
+                <li><strong>'Pending approvals'</strong></li>
+                <li><strong>'Team directory'</strong></li>
+              </ul>
+            </div>
+            """
+
+        # Fallback to None (for non-database or other agent transformations)
+        return None
 
     def generate_response(self, request, conversation, user_message, agent_type, action_type='chat', document_content=''):
         if not self.check_rate_limit(request.user):
@@ -345,9 +522,17 @@ class AIGatewayService:
             return {"response": db_response}
 
         # Strict block: If it's a chat agent and it didn't match the database first heuristics,
-        # we block it immediately to prevent token abuse.
+        # return a helpful response with what the assistant can do.
         if agent_type == 'chat':
-            return {"response": "This feature is coming soon!"}
+            return {
+                "response": (
+                    "<div class='p-3 bg-white border border-slate-200 rounded-xl shadow-sm text-slate-700 text-sm'>"
+                    "I am connected to your live workspace database. You can ask me about your "
+                    "<strong>pending tasks</strong>, <strong>due tasks</strong>, <strong>upcoming meetings</strong>, "
+                    "<strong>leave balance</strong>, <strong>active projects</strong>, or <strong>approvals</strong>."
+                    "</div>"
+                )
+            }
 
         # 2. Gemini Reasoning Routing
         previous_messages = conversation.messages.order_by('created_at')

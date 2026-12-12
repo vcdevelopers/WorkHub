@@ -51,8 +51,9 @@ def dashboard(request):
 
     # ── Tasks: only the current user's assigned tasks ────────────────────────
     from Project.models import Task
+    completed_statuses = ['done', 'completed', 'closed']
     tasks_qs = Task.objects.filter(Q(assigned_to=user) | Q(assignees=user)).select_related('project').distinct().annotate(
-        is_done=Case(When(status__in=['done', 'completed'], then=Value(1)), default=Value(0), output_field=IntegerField())
+        is_done=Case(When(status__in=completed_statuses, then=Value(1)), default=Value(0), output_field=IntegerField())
     ).order_by('is_done', '-created_at')[:50]
 
     today_tasks_data = []
@@ -68,7 +69,7 @@ def dashboard(request):
 
     # ── Delegated Tasks: tasks created by user but assigned to someone else ──
     delegated_qs = Task.objects.filter(created_by=user).exclude(Q(assigned_to=user) | Q(assignees=user)).select_related('project', 'assigned_to').prefetch_related('assignees').distinct().annotate(
-        is_done=Case(When(status__in=['done', 'completed'], then=Value(1)), default=Value(0), output_field=IntegerField())
+        is_done=Case(When(status__in=completed_statuses, then=Value(1)), default=Value(0), output_field=IntegerField())
     ).order_by('is_done', '-created_at')[:20]
     delegated_tasks_data = []
     for t in delegated_qs:
@@ -88,7 +89,7 @@ def dashboard(request):
 
     # ── Merge Boards Cards ───────────────────────────────────────────────────
     cards_qs = Card.objects.filter(assignee=user).select_related('column__board').annotate(
-        is_done=Case(When(status__in=['done', 'completed'], then=Value(1)), default=Value(0), output_field=IntegerField())
+        is_done=Case(When(status__in=completed_statuses, then=Value(1)), default=Value(0), output_field=IntegerField())
     ).order_by('is_done', '-created_at')[:20]
     for c in cards_qs:
         proj_name = "My Boards"
@@ -104,8 +105,13 @@ def dashboard(request):
             "due_date": c.due_date.isoformat() if c.due_date else None,
         })
 
-    pending_tasks_count = Task.objects.filter(assigned_to=user, status__in=['pending', 'in_progress']).count()
-    pending_tasks_count += Card.objects.filter(assignee=user).exclude(status__iexact='done').count()
+    # Accurate pending tasks count: any task assigned to user that is NOT completed
+    pending_tasks_count = Task.objects.filter(
+        Q(assigned_to=user) | Q(assignees=user)
+    ).exclude(status__in=completed_statuses).distinct().count()
+    pending_tasks_count += Card.objects.filter(
+        assignee=user
+    ).exclude(status__in=completed_statuses).distinct().count()
 
     # ── Meetings: only meetings the current user is part of ──────────────────
     # Do NOT include meetings by other visible_users — that leaks data.
@@ -356,17 +362,102 @@ def add_quick_link(request):
 
 def get_ai_context_data(user):
     today = timezone.now().date()
+    completed_statuses = ['done', 'completed', 'closed']
     
-    # 1. Tasks Context (match dashboard logic by fetching both Tasks and Cards)
-    from Project.models import Task
-    tasks_qs = Task.objects.filter(Q(assigned_to=user) | Q(assignees=user)).select_related('project').distinct().order_by('-created_at')[:50]
-    tasks_data = [{"title": t.title, "priority": getattr(t, 'priority', "P3"), "status": t.status, "due": str(t.due_date)} for t in tasks_qs]
+    # 1. Tasks Context (Tasks assigned to current user)
+    from Project.models import Task, Project
+    tasks_qs = Task.objects.filter(
+        Q(assigned_to=user) | Q(assignees=user)
+    ).select_related('project', 'assigned_to').distinct().order_by('-created_at')[:100]
     
-    cards_qs = Card.objects.filter(assignee=user).select_related('column__board').order_by('-created_at')[:20]
+    tasks_data = []
+    for t in tasks_qs:
+        tasks_data.append({
+            "id": t.id,
+            "title": t.title,
+            "priority": getattr(t, 'priority', "P3") or "P3",
+            "status": t.status or "pending",
+            "due": str(t.due_date) if t.due_date else None,
+            "project": t.project.name if t.project else "General",
+            "assigned_to": t.assigned_to.get_full_name() or t.assigned_to.username if t.assigned_to else "Me",
+            "is_mine": True
+        })
+    
+    # 2. Boards Cards assigned to user
+    cards_qs = Card.objects.filter(assignee=user).select_related('column__board').order_by('-created_at')[:50]
     for c in cards_qs:
-        tasks_data.append({"title": c.title, "priority": getattr(c, 'priority', "P3"), "status": c.status, "due": str(c.due_date)})
+        proj_name = f"Board: {c.column.board.title}" if getattr(c, 'column', None) and getattr(c.column, 'board', None) else "My Boards"
+        tasks_data.append({
+            "id": f"board_card_{c.id}",
+            "title": c.title,
+            "priority": getattr(c, 'priority', "P3") or "P3",
+            "status": c.status or "pending",
+            "due": str(c.due_date) if c.due_date else None,
+            "project": proj_name,
+            "assigned_to": user.get_full_name() or user.username,
+            "is_mine": True
+        })
+
+    # 3. Delegated Tasks: created by user but assigned to others
+    delegated_qs = Task.objects.filter(created_by=user).exclude(
+        Q(assigned_to=user) | Q(assignees=user)
+    ).select_related('project', 'assigned_to').distinct().order_by('-created_at')[:50]
     
-    # 2. Calendar / Meetings Context (match dashboard logic)
+    delegated_tasks_data = []
+    for t in delegated_qs:
+        assignee_name = t.assigned_to.get_full_name() or t.assigned_to.username if t.assigned_to else "Unassigned"
+        delegated_tasks_data.append({
+            "id": t.id,
+            "title": t.title,
+            "priority": getattr(t, 'priority', "P3") or "P3",
+            "status": t.status or "pending",
+            "due": str(t.due_date) if t.due_date else None,
+            "project": t.project.name if t.project else "General",
+            "assigned_to": assignee_name,
+            "is_mine": False,
+            "is_delegated": True
+        })
+
+    # Pre-calculated counts
+    user_pending = [t for t in tasks_data if str(t.get('status', '')).lower().strip() not in completed_statuses]
+    user_completed = [t for t in tasks_data if str(t.get('status', '')).lower().strip() in completed_statuses]
+    delegated_pending = [t for t in delegated_tasks_data if str(t.get('status', '')).lower().strip() not in completed_statuses]
+
+    # 4. Check if Admin/Manager and get Workspace Pending Tasks
+    auth_profile = getattr(user, 'auth_profile', None)
+    user_role_rel = getattr(auth_profile, 'role_relationship', None)
+    is_admin = (
+        user.is_superuser
+        or user.is_staff
+        or (user_role_rel and user_role_rel.name.lower() in ('admin', 'org_admin', 'site_admin', 'hr', 'manager'))
+    )
+    
+    all_workspace_pending = []
+    if is_admin:
+        all_pending_qs = Task.objects.exclude(status__in=completed_statuses).select_related('project', 'assigned_to').order_by('-created_at')[:50]
+        for t in all_pending_qs:
+            assignee_name = t.assigned_to.get_full_name() or t.assigned_to.username if t.assigned_to else "Unassigned"
+            all_workspace_pending.append({
+                "id": t.id,
+                "title": t.title,
+                "priority": getattr(t, 'priority', "P3") or "P3",
+                "status": t.status or "pending",
+                "due": str(t.due_date) if t.due_date else None,
+                "project": t.project.name if t.project else "General",
+                "assigned_to": assignee_name,
+            })
+
+    # 5. Projects Context
+    projects_qs = Project.objects.all()[:15]
+    projects_data = [{
+        "id": p.id,
+        "name": p.name,
+        "status": getattr(p, 'status', 'active'),
+        "tasks_count": Task.objects.filter(project=p).count(),
+        "pending_tasks_count": Task.objects.filter(project=p).exclude(status__in=completed_statuses).count()
+    } for p in projects_qs]
+    
+    # 6. Calendar / Meetings Context (match dashboard logic)
     visible_users = get_visible_users(user)
     meetings_qs = Meeting.objects.filter(
         Q(attendees=user) | Q(organizer=user) | Q(organizer__in=visible_users),
@@ -374,7 +465,7 @@ def get_ai_context_data(user):
     ).distinct().order_by('meeting_time')[:10]
     meetings_data = [{"title": m.title, "time": str(m.meeting_time), "duration": m.duration, "type": m.meeting_type} for m in meetings_qs]
     
-    # 3. HR Context (Leave, Approvals, Directory)
+    # 7. HR Context (Leave, Approvals, Directory)
     from hr_requests.models import HRRequest
     try:
         leave_balance = user.auth_profile.leave_balance
@@ -386,22 +477,34 @@ def get_ai_context_data(user):
     hr_requests_qs = HRRequest.objects.filter(user=user, status='pending')
     hr_requests_data = [{"title": r.title, "type": r.type, "detail": r.detail, "status": r.status} for r in hr_requests_qs]
     
-    # We don't have Employee model directly linked to User cleanly here in this snippet, 
-    # but we can just list top employees for context (ideally filtered by visible_users)
     employees_qs = Employee.objects.all()[:20]
     employees_data = [{"name": e.name, "role": e.role} for e in employees_qs]
     
-    # 4. Leads / Boards Context (e.g. Sales Pipeline)
+    # 8. Leads / Boards Context (e.g. Sales Pipeline)
     cards_qs = Card.objects.filter(assignee__in=visible_users).select_related('column')[:20]
     leads_data = [{"title": c.title, "column": c.column.title} for c in cards_qs]
     
-    # 5. Knowledge Base
+    # 9. Knowledge Base
     articles_qs = Article.objects.all()[:15]
     knowledge_data = [{"title": a.title, "excerpt": a.excerpt} for a in articles_qs]
     
     return {
-        "currentUser": {"name": user.get_full_name() or user.username, "role": user_role},
+        "currentUser": {
+            "name": user.get_full_name() or user.username,
+            "role": user_role,
+            "is_admin": is_admin
+        },
+        "taskSummary": {
+            "pendingCount": len(user_pending),
+            "completedCount": len(user_completed),
+            "totalAssigned": len(tasks_data),
+            "delegatedPendingCount": len(delegated_pending),
+            "workspacePendingCount": len(all_workspace_pending)
+        },
         "tasks": tasks_data,
+        "delegatedTasks": delegated_tasks_data,
+        "workspacePendingTasks": all_workspace_pending,
+        "projects": projects_data,
         "meetings": meetings_data,
         "hr": {
             "leaveBalance": leave_balance,

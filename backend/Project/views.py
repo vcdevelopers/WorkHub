@@ -1382,6 +1382,7 @@ class TaskViewSet(TenantModelViewSet):
             'Priority',
             'Status',
             'Created Date',
+            'Created Time',
             'Due Date',
             'Due Time',
             'Project',
@@ -1412,6 +1413,7 @@ class TaskViewSet(TenantModelViewSet):
             'P1',
             'In Progress',
             today_str,
+            '09:30',
             today_str,
             '17:00',
             proj_1,
@@ -1429,6 +1431,7 @@ class TaskViewSet(TenantModelViewSet):
             'P2',
             'Yet to Start',
             today_str,
+            '10:15',
             future_date_1,
             '18:30',
             proj_2,
@@ -1446,6 +1449,7 @@ class TaskViewSet(TenantModelViewSet):
             'P3',
             'Done',
             today_str,
+            '11:00',
             future_date_2,
             '14:00',
             proj_3,
@@ -1646,10 +1650,11 @@ class TaskViewSet(TenantModelViewSet):
                 norm.get('creation_time')
             )
             custom_created_dt = None
+            parsed_c_date = None
+            parsed_c_time = None
+
             if raw_created_date:
                 raw_c_str = str(raw_created_date).strip()
-                parsed_c_date = None
-                parsed_c_time = None
 
                 # Extract time part if embedded in date string (ISO or space separated)
                 if 'T' in raw_c_str:
@@ -1687,15 +1692,16 @@ class TaskViewSet(TenantModelViewSet):
                         except ValueError:
                             pass
 
-                if parsed_c_date:
-                    if raw_created_time:
-                        parsed_c_time = parse_flexible_time(raw_created_time)
-                    if not parsed_c_time:
-                        parsed_c_time = now.time()
+            if raw_created_time:
+                parsed_c_time = parse_flexible_time(raw_created_time)
 
-                    custom_created_dt = timezone.datetime.combine(parsed_c_date, parsed_c_time)
-                    if timezone.is_naive(custom_created_dt):
-                        custom_created_dt = timezone.make_aware(custom_created_dt, timezone.get_current_timezone())
+            if parsed_c_date or parsed_c_time:
+                final_c_date = parsed_c_date or now.date()
+                final_c_time = parsed_c_time or now.time()
+
+                custom_created_dt = timezone.datetime.combine(final_c_date, final_c_time)
+                if timezone.is_naive(custom_created_dt):
+                    custom_created_dt = timezone.make_aware(custom_created_dt, timezone.get_current_timezone())
 
             # Robust due date extraction across variations
             raw_due_date = norm.get('due_date') or norm.get('duedate') or norm.get('due') or norm.get('date') or norm.get('deadline') or norm.get('task_due_date') or norm.get('target_date')
